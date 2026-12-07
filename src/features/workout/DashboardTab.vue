@@ -1,378 +1,464 @@
 <script setup lang="ts">
 import { ref, computed } from "vue";
 import {
-  getWorkoutsByGoal,
-  QUICK_FOOD_PRESETS,
   type MealLog,
   type QuickFoodPreset,
   type WorkoutItem,
 } from "../../shared/types/fitness.ts";
-import type { UserProfile } from "../../shared/types/auth.ts";
-import WorkoutGuideModal from "../../components/WorkoutGuideModal.vue";
+import WorkoutGuideModal from "./WorkoutGuideModal.vue";
+import { useProfileQuery } from "../profile/useProfileQuery.ts";
+import {
+  getTodayKey,
+  useFitnessHistoryQuery,
+  useFitnessMutations,
+  useWeeklyWorkoutsQuery,
+} from "./useFitnessQueries.ts";
+import { useRouter } from "vue-router";
+import { calculateDailyBurnedCalories } from "./caloriesBurnCalories.ts";
+import { analyzeFoodImageWithGemini } from "../nutrition/aiMealScanner.ts";
+import { useAppStore } from "@/app/store/useAppStore.ts";
 
-const props = defineProps<{
-  profile: UserProfile;
-  pushupCount: number;
-  meals: MealLog[];
-  completedWorkouts: string[];
-  workouts: WorkoutItem[];
-}>();
+const router = useRouter();
+const todayKey = getTodayKey();
+const retryingMealId = ref<string | null>(null);
+const retryError = ref("");
 
-const emit = defineEmits<{
-  (e: "add-pushup", amount: number): void;
-  (e: "undo-pushup"): void;
-  (e: "toggle-workout", id: string): void;
-  (e: "quick-add-preset", preset: QuickFoodPreset): void;
-  (e: "delete-meal", id: string): void;
-  (e: "navigate-scan"): void;
-}>();
+const appStore = useAppStore();
 
-const selectedGuide = ref<WorkoutItem | null>(null);
+const { data: profile, isLoading: isProfileLoading } = useProfileQuery();
+const { data: weeklyWorkouts, isLoading: isWorkoutsLoading } =
+  useWeeklyWorkoutsQuery();
+const { data: fitnessHistory, isLoading: isHistoryLoading } =
+  useFitnessHistoryQuery();
+const { syncDailyLog, quickAddPreset, deleteMeal, updateMeal } =
+  useFitnessMutations();
+
+const selectedWorkoutGuide = ref<WorkoutItem | null>(null);
+const activeWeight = computed(
+  () => todayRecord.value.weight ?? profile.value?.target_weight_kg ?? 65,
+);
+
+const burnedCalories = computed(() => {
+  return calculateDailyBurnedCalories(
+    todayRecord.value.completedWorkouts,
+    weeklyWorkouts.value || [],
+    todayRecord.value.pushups,
+    activeWeight.value,
+  );
+});
+
+const netCalories = computed(() => {
+  return totalCalories.value - burnedCalories.value;
+});
+
+const todayWorkouts = computed(() => {
+  const todayDow = new Date().getDay(); // 0 (Sun) - 6 (Sat)
+  return (weeklyWorkouts.value || []).filter((w) =>
+    w.dayOfWeek?.includes(todayDow),
+  );
+});
+
+const todayRecord = computed(() => {
+  return (
+    fitnessHistory.value?.[todayKey] || {
+      date: todayKey,
+      pushups: 0,
+      meals: [],
+      completedWorkouts: [],
+    }
+  );
+});
 
 const totalCalories = computed(() =>
-  props.meals.reduce((s, m) => s + m.calories, 0),
+  todayRecord.value.meals.reduce((s, m) => s + m.calories, 0),
 );
 const totalProtein = computed(() =>
-  props.meals.reduce((s, m) => s + m.protein, 0),
-);
-const totalCarbs = computed(() => props.meals.reduce((s, m) => s + m.carbs, 0));
-const totalFat = computed(() => props.meals.reduce((s, m) => s + m.fat, 0));
-
-const remainingCalories = computed(() =>
-  Math.max(0, props.profile.target_calories - totalCalories.value),
-);
-const caloriePercent = computed(() =>
-  Math.min(
-    100,
-    Math.round((totalCalories.value / props.profile.target_calories) * 100),
-  ),
+  todayRecord.value.meals.reduce((s, m) => s + m.protein, 0),
 );
 
-// SVG Circle Ring Math (r = 46 -> circumference ≈ 289)
-const CIRCUMFERENCE = 2 * Math.PI * 46;
-const strokeDashoffset = computed(
-  () => CIRCUMFERENCE - (caloriePercent.value / 100) * CIRCUMFERENCE,
-);
-
-console.log(props.workouts);
-
-const workoutList = computed(() =>
-  props.workouts.length > 0
-    ? props.workouts
-    : getWorkoutsByGoal(props.profile.goal_type, props.profile.workout_phase),
-);
-const workoutProgress = computed(() => {
-  if (workoutList.value.length === 0) return 0;
-  const done = workoutList.value.filter((w) =>
-    props.completedWorkouts.includes(w.id),
-  ).length;
-  return Math.round((done / workoutList.value.length) * 100);
+const calorieProgress = computed(() => {
+  const target = profile.value?.target_calories || 2000;
+  return Math.min(100, Math.round((totalCalories.value / target) * 100));
 });
+
+const QUICK_PRESETS: QuickFoodPreset[] = [
+  {
+    id: "1",
+    foodName: "2 Telur Rebus",
+    calories: 155,
+    protein: 13,
+    carbs: 1,
+    emoji: "🥚",
+    fat: 11,
+    burnRunKm: 2.2,
+  },
+  {
+    id: "2",
+    foodName: "Dada Ayam Kukus 100g",
+    calories: 165,
+    protein: 31,
+    carbs: 0,
+    emoji: "🍗",
+    fat: 3.6,
+    burnRunKm: 2.5,
+  },
+  {
+    id: "3",
+    foodName: "Nasi Putih 100g",
+    calories: 130,
+    protein: 2.7,
+    carbs: 28,
+    emoji: "🥣",
+    fat: 0.3,
+    burnRunKm: 1.8,
+  },
+  {
+    id: "4",
+    foodName: "Salmon",
+    calories: 206,
+    protein: 22,
+    carbs: 0,
+    emoji: "🐟",
+    fat: 15,
+    burnRunKm: 3.0,
+  },
+  {
+    id: "5",
+    foodName: "Kacang Almond",
+    calories: 164,
+    protein: 6,
+    carbs: 6,
+    emoji: "🌰",
+    fat: 14,
+    burnRunKm: 2.0,
+  },
+];
+
+async function handleAddPushup(amount: number) {
+  const current = todayRecord.value;
+  await syncDailyLog.mutateAsync({
+    ...current,
+    pushups: current.pushups + amount,
+  });
+}
+
+async function handleUndoPushup() {
+  const current = todayRecord.value;
+  if (current.pushups > 0) {
+    await syncDailyLog.mutateAsync({
+      ...current,
+      pushups: Math.max(0, current.pushups - 1),
+    });
+  }
+}
+
+async function handleToggleWorkout(workoutId: string) {
+  const current = todayRecord.value;
+  const exists = current.completedWorkouts.includes(workoutId);
+  const updatedCompleted = exists
+    ? current.completedWorkouts.filter((id) => id !== workoutId)
+    : [...current.completedWorkouts, workoutId];
+
+  await syncDailyLog.mutateAsync({
+    ...current,
+    completedWorkouts: updatedCompleted,
+  });
+}
+
+async function handleQuickAdd(preset: QuickFoodPreset) {
+  await quickAddPreset(preset);
+}
+
+// async function handleDeleteMeal(mealId: string) {
+//   await deleteMeal.mutateAsync(mealId);
+// }
+
+async function handleRetryScanMeal(meal: MealLog) {
+  if (!meal.imageBase64) return;
+  retryingMealId.value = meal.id;
+
+  try {
+    const result = await analyzeFoodImageWithGemini(
+      meal.imageBase64,
+      appStore.apiKey,
+    );
+    const burnRunKm = Number((result.calories / 70).toFixed(1));
+    await updateMeal.mutateAsync({
+      ...meal,
+      foodName: result.foodName,
+      calories: result.calories,
+      protein: result.protein,
+      fat: result.fat,
+      burnRunKm,
+      burnRunMinutes: Math.round(burnRunKm * 10),
+      burnPushups: result.calories * 2,
+      coachAdvice: result.coachAdvice,
+      status: "analyzed",
+    });
+  } catch (err: any) {
+    retryError.value =
+      err.message || "API masih sibuk, coba lagi beberapa saat lagi.";
+  } finally {
+    retryingMealId.value = null;
+  }
+}
 </script>
 
 <template>
-  <main class="p-4 space-y-4 flex-1">
-    <!-- 1. Hero Nutrition Card dengan Circular Ring -->
+  <main class="p-4 space-y-5 flex-1">
+    <!-- Loading State Awal -->
     <div
-      class="bg-linear-to-br from-slate-900 to-slate-800/90 rounded-3xl p-5 border border-slate-700/60 shadow-lg space-y-4"
+      v-if="isProfileLoading || isWorkoutsLoading || isHistoryLoading"
+      class="py-12 text-center text-xs text-slate-400"
     >
-      <div class="flex items-center justify-between gap-4">
-        <!-- SVG Circular Progress -->
-        <div
-          class="relative w-28 h-28 shrink-0 flex items-center justify-center"
-        >
-          <svg class="w-28 h-28 -rotate-90" viewBox="0 0 104 104">
-            <circle
-              cx="52"
-              cy="52"
-              r="46"
-              stroke="#1e293b"
-              stroke-width="9"
-              fill="transparent"
-            />
-            <circle
-              cx="52"
-              cy="52"
-              r="46"
-              :stroke="
-                totalCalories > profile.target_calories ? '#f43f5e' : '#10b981'
-              "
-              stroke-width="9"
-              stroke-linecap="round"
-              fill="transparent"
-              :stroke-dasharray="CIRCUMFERENCE"
-              :stroke-dashoffset="strokeDashoffset"
-              class="transition-all duration-500"
-            />
-          </svg>
-          <div
-            class="absolute inset-0 flex flex-col items-center justify-center text-center"
-          >
-            <span class="text-xl font-black text-white leading-none">{{
-              remainingCalories
-            }}</span>
-            <span class="text-[10px] text-slate-400 mt-1">sisa kkal</span>
-          </div>
-        </div>
-
-        <!-- Ringkasan Target & Makro -->
-        <div class="flex-1 space-y-2.5">
-          <div class="flex justify-between items-baseline">
-            <span class="text-xs text-slate-400">Masuk / Target</span>
-            <span class="text-xs font-bold text-slate-200"
-              >{{ totalCalories }} / {{ profile.target_calories }} kkal</span
-            >
-          </div>
-
-          <!-- Protein Bar -->
-          <div>
-            <div class="flex justify-between text-[11px] mb-1">
-              <span class="text-sky-400 font-semibold">Protein</span>
-              <span class="text-slate-300 font-bold"
-                >{{ totalProtein }}g / {{ profile.target_protein }}g</span
-              >
-            </div>
-            <div class="w-full bg-slate-950 rounded-full h-2 overflow-hidden">
-              <div
-                class="bg-sky-400 h-2 transition-all duration-300"
-                :style="{
-                  width:
-                    Math.min(
-                      100,
-                      (totalProtein / profile.target_protein) * 100,
-                    ) + '%',
-                }"
-              ></div>
-            </div>
-          </div>
-
-          <!-- Karbo & Lemak Mini Badges -->
-          <div class="grid grid-cols-2 gap-2 pt-0.5 text-[11px]">
-            <div
-              class="bg-slate-950/60 px-2.5 py-1.5 rounded-xl flex justify-between"
-            >
-              <span class="text-slate-400">Karbo</span>
-              <span class="font-bold text-amber-300">{{ totalCarbs }}g</span>
-            </div>
-            <div
-              class="bg-slate-950/60 px-2.5 py-1.5 rounded-xl flex justify-between"
-            >
-              <span class="text-slate-400">Lemak</span>
-              <span class="font-bold text-rose-300">{{ totalFat }}g</span>
-            </div>
-          </div>
-        </div>
-      </div>
+      Menyiapkan ringkasan latihan & nutrisi hari ini...
     </div>
 
-    <!-- 2. Checklist Latihan Hari Ini (Sesuai Goal User + Panduan Visual) -->
-    <div
-      class="bg-slate-900/90 rounded-3xl p-4 border border-slate-800 space-y-3"
-    >
-      <div class="flex justify-between items-center">
+    <template v-else-if="profile">
+      <!-- Ringkasan Kalori & Protein -->
+      <section
+        class="bg-slate-900 border border-slate-800 rounded-2xl p-4 space-y-3"
+      >
+        <div class="flex justify-between items-end">
+          <div>
+            <p class="text-xs text-slate-400">Asupan Kalori Hari Ini</p>
+            <p class="text-2xl font-extrabold text-white">
+              {{ totalCalories }}
+              <span class="text-xs font-normal text-slate-400"
+                >/ {{ profile.target_calories }} kkal</span
+              >
+            </p>
+          </div>
+          <div class="text-right">
+            <p class="text-xs text-slate-400">Protein</p>
+            <p class="text-sm font-bold text-emerald-400">
+              {{ totalProtein }}g / {{ profile.target_protein }}g
+            </p>
+          </div>
+        </div>
+        <div
+          class="grid grid-cols-3 gap-2 pt-2 border-t border-slate-800/80 text-center"
+        >
+          <div>
+            <p class="text-[10px] text-slate-400">Masuk</p>
+            <p class="text-xs font-bold text-white">
+              +{{ totalCalories }} kkal
+            </p>
+          </div>
+          <div>
+            <p class="text-[10px] text-slate-400">Terbakar</p>
+            <p class="text-xs font-bold text-amber-400">
+              -{{ burnedCalories }} kkal
+            </p>
+          </div>
+          <div>
+            <p class="text-[10px] text-slate-400">Kalori Bersih</p>
+            <p class="text-xs font-bold text-emerald-400">
+              {{ netCalories }} kkal
+            </p>
+          </div>
+        </div>
+
+        <div class="w-full h-2.5 bg-slate-800 rounded-full overflow-hidden">
+          <div
+            class="h-full bg-emerald-500 transition-all duration-300"
+            :style="{ width: `${calorieProgress}%` }"
+          />
+        </div>
+      </section>
+
+      <!-- Counter Push-Up Harian -->
+      <section
+        class="bg-slate-900 border border-slate-800 rounded-2xl p-4 flex items-center justify-between"
+      >
         <div>
-          <h2 class="font-bold text-sm text-white">
-            Checklist Latihan Hari Ini
-          </h2>
-          <p class="text-[11px] text-slate-400">
-            {{
-              profile.goal_type === "toning"
-                ? "Program Toning & Kebugaran"
-                : profile.goal_type === "fat_loss"
-                  ? "Program Fat Loss Aktif"
-                  : profile.workout_phase === 1
-                    ? "Fase 1 • Bodyweight & Barbel 3 kg"
-                    : "Fase 2 • Hypertrophy Barbel 20 kg"
-            }}
+          <p class="text-xs text-slate-400">Tabungan Push-Up Harian</p>
+          <p class="text-2xl font-extrabold text-amber-400">
+            {{ todayRecord.pushups }}
+            <span class="text-xs font-normal text-slate-400">/ 50 reps</span>
           </p>
         </div>
-        <span
-          class="text-xs font-bold px-2.5 py-1 rounded-full bg-emerald-500/15 text-emerald-400"
-        >
-          {{ workoutProgress }}%
-        </span>
-      </div>
-
-      <div class="space-y-2">
-        <div
-          v-for="item in workoutList"
-          :key="item.id"
-          class="p-3 rounded-2xl border transition flex items-center gap-3"
-          :class="
-            completedWorkouts.includes(item.id)
-              ? 'bg-emerald-500/10 border-emerald-500/40'
-              : 'bg-slate-950/70 border-slate-800 hover:border-slate-700'
-          "
-        >
-          <!-- Area Centang -->
-          <div
-            @click="emit('toggle-workout', item.id)"
-            class="flex items-center gap-3 flex-1 min-w-0 cursor-pointer active:scale-[0.99]"
+        <div class="flex items-center gap-2">
+          <button
+            @click="handleUndoPushup"
+            :disabled="
+              todayRecord.pushups === 0 || syncDailyLog.isPending.value
+            "
+            class="px-3 py-2 rounded-xl text-xs font-semibold bg-slate-800 text-slate-300 disabled:opacity-40"
           >
-            <div
-              class="w-5 h-5 shrink-0 rounded-full flex items-center justify-center border text-xs font-bold transition"
-              :class="
-                completedWorkouts.includes(item.id)
-                  ? 'bg-emerald-500 border-emerald-500 text-slate-950'
-                  : 'border-slate-600'
-              "
-            >
-              <span v-if="completedWorkouts.includes(item.id)">✓</span>
-            </div>
-            <div class="flex-1 min-w-0">
+            -5
+          </button>
+          <button
+            @click="handleAddPushup(10)"
+            :disabled="syncDailyLog.isPending.value"
+            class="px-4 py-2 rounded-xl text-xs font-bold bg-amber-500 text-slate-950 hover:bg-amber-400 disabled:opacity-50"
+          >
+            +10 Reps
+          </button>
+        </div>
+      </section>
+
+      <!-- Jadwal Latihan Hari Ini -->
+      <section class="space-y-2.5">
+        <div class="flex justify-between items-center">
+          <h2 class="text-sm font-bold text-white">Latihan Hari Ini</h2>
+          <RouterLink
+            to="/schedule"
+            class="text-xs text-emerald-400 hover:underline"
+          >
+            Lihat 1 Minggu
+          </RouterLink>
+        </div>
+
+        <div
+          v-if="todayWorkouts.length === 0"
+          class="bg-slate-900/60 border border-slate-800 rounded-2xl p-4 text-xs text-slate-400 text-center"
+        >
+          Hari ini jadwalnya <strong>Active Recovery / Rest</strong>. Tetap jaga
+          asupan protein!
+        </div>
+
+        <div
+          v-for="item in todayWorkouts"
+          :key="item.id"
+          class="bg-slate-900 border border-slate-800 rounded-2xl p-3.5 flex items-start justify-between gap-3"
+        >
+          <div class="flex items-start gap-3">
+            <input
+              type="checkbox"
+              :checked="todayRecord.completedWorkouts.includes(item.id)"
+              @change="handleToggleWorkout(item.id)"
+              class="mt-1 h-4 w-4 accent-emerald-500 rounded cursor-pointer"
+            />
+            <div>
               <p
-                class="text-xs font-semibold truncate"
+                class="text-sm font-semibold"
                 :class="
-                  completedWorkouts.includes(item.id)
+                  todayRecord.completedWorkouts.includes(item.id)
                     ? 'line-through text-slate-500'
-                    : 'text-slate-100'
+                    : 'text-white'
                 "
               >
                 {{ item.title }}
               </p>
-              <div class="flex items-center gap-1.5 mt-0.5">
-                <span class="text-[10px] text-amber-400 font-medium shrink-0"
-                  >⏱ {{ item.restTime }}</span
-                >
-                <span class="text-[10px] text-slate-500 truncate"
-                  >• {{ item.desc }}</span
-                >
-              </div>
+              <p class="text-xs text-slate-400 mt-0.5">{{ item.desc }}</p>
             </div>
           </div>
 
-          <!-- Tombol Panduan Visual & Rest Timer -->
           <button
-            type="button"
-            @click.stop="selectedGuide = item"
-            class="shrink-0 px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-sky-500/20 text-sky-400 border border-slate-700 text-[11px] font-semibold transition"
+            @click="selectedWorkoutGuide = item"
+            class="text-[11px] px-2.5 py-1 rounded-lg bg-slate-800 text-emerald-400 shrink-0"
           >
             Panduan
           </button>
         </div>
-      </div>
-    </div>
+      </section>
 
-    <!-- 3. Counter Push-up -->
-    <div class="bg-slate-900/90 rounded-3xl p-4 border border-slate-800">
-      <div class="flex justify-between items-center mb-3">
-        <div>
-          <h2 class="font-bold text-sm text-white">Nyicil Push-up Harian</h2>
-          <p class="text-[11px] text-slate-400">
-            {{
-              profile.gender === "female"
-                ? "Target: 20 - 30 repetisi / hari"
-                : "Target: 40 - 50 repetisi / hari"
-            }}
-          </p>
-        </div>
-        <div class="text-right">
-          <span class="text-2xl font-black text-amber-400">{{
-            pushupCount
-          }}</span>
-          <span class="text-xs text-slate-400"> reps</span>
-        </div>
-      </div>
-      <div class="grid grid-cols-4 gap-2">
-        <button
-          @click="emit('add-pushup', 5)"
-          class="py-2.5 rounded-xl bg-slate-800 hover:bg-emerald-600 font-bold text-xs transition"
-        >
-          +5
-        </button>
-        <button
-          @click="emit('add-pushup', 10)"
-          class="py-2.5 rounded-xl bg-slate-800 hover:bg-emerald-600 font-bold text-xs transition"
-        >
-          +10
-        </button>
-        <button
-          @click="emit('add-pushup', 12)"
-          class="py-2.5 rounded-xl bg-slate-800 hover:bg-emerald-600 font-bold text-xs transition"
-        >
-          +12
-        </button>
-        <button
-          @click="emit('undo-pushup')"
-          class="py-2.5 rounded-xl bg-slate-950 text-slate-400 text-xs"
-        >
-          Undo
-        </button>
-      </div>
-    </div>
-
-    <!-- 4. Catatan Makan + Quick-Log Horizontal Scroll -->
-    <div class="space-y-2.5">
-      <div class="flex justify-between items-center">
-        <h2 class="font-bold text-sm text-white">Catatan Makan Hari Ini</h2>
-        <button
-          @click="emit('navigate-scan')"
-          class="text-xs px-3 py-1.5 rounded-full bg-emerald-500 text-slate-950 font-bold shadow-sm"
-        >
-          📷 Scan Foto AI
-        </button>
-      </div>
-
-      <!-- Quick-Log Menu Harian (Scroll Samping) -->
-      <div class="flex gap-2 overflow-x-auto pb-1 no-scrollbar">
-        <button
-          v-for="preset in QUICK_FOOD_PRESETS"
-          :key="preset.id"
-          @click="emit('quick-add-preset', preset)"
-          class="shrink-0 bg-slate-900 hover:bg-slate-800 border border-slate-800 rounded-2xl px-3 py-2 text-left transition active:scale-95"
-        >
-          <p class="text-xs font-semibold text-slate-200">
-            {{ preset.emoji }} {{ preset.foodName }}
-          </p>
-          <p class="text-[10px] text-emerald-400 font-medium mt-0.5">
-            +{{ preset.calories }} kkal • {{ preset.protein }}g P
-          </p>
-        </button>
-      </div>
-
-      <div
-        v-if="meals.length === 0"
-        class="text-center py-6 bg-slate-900/50 rounded-2xl border border-dashed border-slate-800 text-xs text-slate-400"
-      >
-        Belum ada catatan makan. Pilih menu cepat di atas atau klik
-        <b>Scan Foto AI</b>!
-      </div>
-
-      <div
-        v-for="meal in meals"
-        :key="meal.id"
-        class="bg-slate-900/80 p-3.5 rounded-2xl border border-slate-800 flex justify-between items-center gap-3"
-      >
-        <div class="flex-1 min-w-0">
-          <p class="font-semibold text-sm text-slate-100 truncate">
-            {{ meal.foodName }}
-          </p>
-          <p class="text-[11px] text-slate-400">
-            {{ meal.time }} • Protein {{ meal.protein }}g • Karbo
-            {{ meal.carbs }}g
-          </p>
-        </div>
-        <div class="flex items-center gap-2.5 shrink-0">
-          <span class="font-bold text-emerald-400 text-sm"
-            >{{ meal.calories }} kkal</span
-          >
+      <!-- Quick Add & Catatan Makanan Hari Ini -->
+      <section class="space-y-2.5">
+        <div class="flex justify-between items-center">
+          <h2 class="text-sm font-bold text-white">Catatan Makanan</h2>
           <button
-            @click="emit('delete-meal', meal.id)"
-            title="Hapus"
-            class="w-7 h-7 rounded-xl bg-rose-500/10 hover:bg-rose-500/25 text-rose-400 flex items-center justify-center text-xs transition"
+            @click="router.push({ name: 'scan' })"
+            class="text-xs px-3 py-1.5 rounded-xl font-bold bg-emerald-500 text-slate-950"
           >
-            ✕
+            + Scan AI
           </button>
         </div>
-      </div>
-    </div>
 
-    <!-- Modal Panduan Visual & Rest Timer -->
+        <!-- Preset Cepat -->
+        <div class="flex gap-2 overflow-x-auto pb-1">
+          <button
+            v-for="preset in QUICK_PRESETS"
+            :key="preset.foodName"
+            @click="handleQuickAdd(preset)"
+            class="text-[11px] px-3 py-1.5 rounded-full bg-slate-900 border border-slate-800 text-slate-200 hover:border-emerald-500/50 whitespace-nowrap shrink-0"
+          >
+            + {{ preset.foodName }} ({{ preset.calories }} kkal)
+          </button>
+        </div>
+
+        <!-- List Makanan -->
+        <div
+          v-if="todayRecord.meals.length === 0"
+          class="text-xs text-slate-500 text-center py-4"
+        >
+          Belum ada makanan tercatat hari ini.
+        </div>
+
+        <p v-if="retryError" class="text-[11px] text-rose-400">
+          {{ retryError }}
+        </p>
+
+        <div
+          v-for="meal in todayRecord.meals"
+          :key="meal.id"
+          class="bg-slate-900 border rounded-xl p-3 flex items-center justify-between gap-3"
+          :class="
+            meal.status === 'pending'
+              ? 'border-amber-500/40 bg-amber-500/5'
+              : 'border-slate-800'
+          "
+        >
+          <div class="flex items-center gap-3 min-w-0">
+            <!-- Thumbnail foto jika status masih pending -->
+            <img
+              v-if="meal.status === 'pending' && meal.imageBase64"
+              :src="`data:image/jpeg;base64,${meal.imageBase64}`"
+              alt="Pending food"
+              class="w-11 h-11 rounded-lg object-cover border border-amber-500/30 shrink-0"
+            />
+            <div class="min-w-0">
+              <div class="flex items-center gap-1.5">
+                <p class="text-xs font-semibold text-white truncate">
+                  {{ meal.foodName }}
+                </p>
+                <span
+                  v-if="meal.status === 'pending'"
+                  class="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 font-bold shrink-0"
+                >
+                  Pending AI
+                </span>
+              </div>
+              <p class="text-[11px] text-slate-400">
+                <template v-if="meal.status === 'pending'">
+                  Tersimpan pukul {{ meal.time }} • Klik Scan Ulang saat API
+                  siap
+                </template>
+                <template v-else>
+                  {{ meal.time }} • {{ meal.calories }} kkal • P:
+                  {{ meal.protein }}g
+                </template>
+              </p>
+            </div>
+          </div>
+
+          <div class="flex items-center gap-2 shrink-0">
+            <button
+              v-if="meal.status === 'pending'"
+              @click="handleRetryScanMeal(meal)"
+              :disabled="retryingMealId === meal.id"
+              class="text-[11px] font-bold px-2.5 py-1.5 rounded-lg bg-amber-500 text-slate-950 hover:bg-amber-400 disabled:opacity-50"
+            >
+              {{ retryingMealId === meal.id ? "⏳..." : "🔄 Scan Ulang" }}
+            </button>
+
+            <button
+              @click="deleteMeal.mutate(meal.id)"
+              class="text-xs text-rose-400 hover:text-rose-300 px-1"
+            >
+              Hapus
+            </button>
+          </div>
+        </div>
+      </section>
+    </template>
+
+    <!-- Modal Panduan Gerakan -->
     <WorkoutGuideModal
-      v-if="selectedGuide"
-      :workout="selectedGuide"
-      @close="selectedGuide = null"
-      @mark-done="emit('toggle-workout', $event)"
+      v-if="selectedWorkoutGuide"
+      :workout="selectedWorkoutGuide"
+      @close="selectedWorkoutGuide = null"
     />
   </main>
 </template>

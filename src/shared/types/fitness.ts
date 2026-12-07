@@ -1,4 +1,4 @@
-import type { GoalType } from "../../utils/nutritionCalculator";
+import type { GoalType } from "@/features/nutrition/nutritionCalculator";
 
 export interface MealAnalysis {
   foodName: string;
@@ -15,6 +15,8 @@ export interface MealAnalysis {
 export interface MealLog extends MealAnalysis {
   id: string;
   time: string;
+  status?: "analyzed" | "pending";
+  imageBase64?: string;
 }
 
 export interface DailyRecord {

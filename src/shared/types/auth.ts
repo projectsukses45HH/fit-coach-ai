@@ -2,7 +2,7 @@ import type {
   ActivityLevel,
   Gender,
   GoalType,
-} from "../../utils/nutritionCalculator";
+} from "../../features/nutrition/nutritionCalculator";
 export interface UserProfile {
   id: string;
   full_name: string;
@@ -16,4 +16,5 @@ export interface UserProfile {
   target_calories: number;
   target_protein: number;
   workout_phase: 1 | 2;
+  weight_kg?: number;
 }
